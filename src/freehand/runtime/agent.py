@@ -1674,7 +1674,8 @@ class Agent:
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.flush_notes()
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-                self.journal("user", text=text, images=len(images or []))
+                pictures = sum(p.get("type") != "input_audio" for p in images or [])
+                self.journal("user", text=text, images=pictures)
                 self.meta["status"] = "running"
                 self.save_transcript()
                 status, summary = self.run_turn(interactive=True)
@@ -1722,8 +1723,9 @@ class Agent:
             self.flush_notes()
             for text, images in self.take_pending():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
-                self.journal("user", text=text, queued=True, images=len(images))
-                self.observe("delivered", text=text, images=images)
+                pictures = [p for p in images if p.get("type") != "input_audio"]
+                self.journal("user", text=text, queued=True, images=len(pictures))
+                self.observe("delivered", text=text, images=pictures)
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()

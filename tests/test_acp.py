@@ -525,3 +525,77 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+def sound_block(sample):
+    import base64
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setparams((1, 1, 8000, 0, "NONE", ""))
+        out.writeframes(bytes([sample]) * 800)
+    return {"type": "audio", "data": base64.b64encode(buf.getvalue()).decode(), "mimeType": "audio/wav"}
+
+
+def test_audio_on_first_prompt_and_steer_during_edit(peers, tmp_path):
+    # Hold an old snapshot across the incoming steer: a concurrent transcript writer would lose it.
+    command = """python3 - <<'PY'
+import json, os, time
+from pathlib import Path
+p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'
+t = json.loads(p.read_text())
+Path('read').touch()
+while not Path('release').exists(): time.sleep(.02)
+t['items'][0]['content'].append({'type': 'input_text', 'text': 'edit survived'})
+p.write_text(json.dumps(t))
+PY"""
+    srv = FakeResponses([[call("bash", 1, command=command)], [say("done")], [say("again")]])
+    session.write_settings({"api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+                            "model": "gpt-6.3-astra", "session_titles": "off"})
+    first, second = sound_block(100), sound_block(150)
+    try:
+        peer = peers()
+        caps = peer.initialize()["agentCapabilities"]
+        assert caps["promptCapabilities"]["audio"] and caps["_meta"]["freehandAudioSteer"]
+        sid = peer.new(tmp_path)
+        params = {"sessionId": sid, "prompt": [second]}
+        assert "error" in peer.response(peer.send("_freehand/steer", params))
+        rid = peer.send("session/prompt", {"sessionId": sid, "prompt": [first]})
+        deadline = time.monotonic() + 12
+        while not (tmp_path / "read").exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert (tmp_path / "read").exists()
+        assert peer.request("_freehand/steer", params) == {"queued": True}
+        assert len(srv.requests) == 1
+        (tmp_path / "release").touch()
+        assert peer.response(rid)["result"] == {"stopReason": "end_turn"}
+        peer.request("session/load", {"cwd": str(tmp_path), "sessionId": sid, "mcpServers": []})
+        assert peer.response(peer.prompt(sid, "resume"))["result"]["stopReason"] == "end_turn"
+        assert len(srv.requests) == 3
+        for i, request in enumerate(srv.requests):
+            parts = [p for m in request["input"] if m.get("role") == "user" for p in m["content"]]
+            audio = [p["audio_url"] for p in parts if p["type"] == "input_audio"]
+            assert audio == ["data:audio/wav;base64," + a["data"] for a in ([first, second] if i else [first])]
+            assert any(p.get("text") == "edit survived" for p in parts) == bool(i)
+        assert second["data"] not in json.dumps(peer.seen)
+    finally:
+        (tmp_path / "release").touch()
+        srv.close()
+
+
+def test_audio_rejected_before_sending_on_incompatible_model(peers, tmp_path):
+    srv = FakeResponses([[say("not expected")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        for part in (sound_block(42), dict(sound_block(42), mimeType="audio/ogg"),
+                     dict(sound_block(42), data="bad base64")):
+            result = peer.response(peer.send("session/prompt", {"sessionId": sid, "prompt": [part]}))
+            assert result["error"]["code"] == -32602
+        assert not srv.requests
+    finally:
+        srv.close()
