@@ -100,14 +100,17 @@ On GPT-6.3 Astra with Responses, `session/prompt` also accepts standard ACP `aud
 the model, not a transcriber. The 16 MiB JSON line limit includes encoding and all other blocks. Audio stays in the
 saved transcript and request traces and may be sent again on later calls. History replay does not stream audio back.
 
-Different sessions can run concurrently. A second `session/prompt` in a busy session is still rejected. Clients
-that see `agentCapabilities._meta.freehandAudioSteer` can explicitly send `_freehand/steer` with `sessionId` and
-`prompt` (audio and optional text) during a running prompt. This is a Freehand extension, not a second ACP turn.
-`{"queued": true}` means queued, not heard. It uses the regular inbox, after transcript edits, at the next model call
-or as a follow-up if the current response finishes. Cancellation can discard pending input. An idle session returns
-`-32000` without queuing. Do not resubmit on a lost response.
+Clients that see `agentCapabilities._meta.freehandTextSteer` may explicitly send `_freehand/steer` with the
+running `sessionId` and a `prompt` array of text blocks.
+Clients that also see `agentCapabilities._meta.freehandAudioSteer` can include audio blocks, with or without text.
+This is a Freehand extension, not a second ACP turn.
+`{"queued": true}` means queued, not heard. It does not interrupt the current request or command. The agent loads
+transcript edits, appends the queued input and saves `transcript.json` before the next model call. If the response
+finishes first, the controller processes a follow-up. Cancellation can discard pending input. An idle session
+returns `-32000` without queuing. Do not resubmit on a lost response.
 
-One ACP process owns each session's client MCP binding at a time. Closing
+Different sessions can run concurrently in one process. A second prompt in an already-busy session is rejected, not
+silently turned into a steering message. One ACP process owns each session's client MCP binding at a time. Closing
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
 There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP

@@ -153,6 +153,9 @@ class Conversation:
             elif kind == "tool_end":
                 self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
                 self.tool = None
+            elif kind == "user":
+                # The controller picked up a follow-up after the previous response finished.
+                self.status = "running"
             elif kind == "turn_end":
                 self.status = event["status"]
                 # only a session another process took first ends in an error with the message handed back
@@ -165,12 +168,12 @@ class Conversation:
         agent = self.ctl.agent
         if audio and (agent.provider.name != "openai-responses" or agent.cfg.get("model") != "gpt-6.3-astra"):
             raise RpcError(-32602, "Audio requires GPT-6.3 Astra on Responses.")
-        return text.strip() or ("(audio)" if audio else ""), images, audio
+        return text if text.strip() else ("(audio)" if audio else ""), images, audio
 
     def steer(self, blocks: Any) -> dict:
         text, images, audio = self.message(blocks)
-        if not audio or images:
-            raise RpcError(-32602, "Audio steering requires audio and optional text.")
+        if images or any(b["type"] not in ("audio", "text") for b in blocks):
+            raise RpcError(-32602, "Steering requires text or audio blocks.")
         # The turn_end event takes this same lock before the controller checks for leftovers.
         # Do not take the controller lock here: events may be emitted under it.
         with self.lock:
@@ -329,7 +332,7 @@ class Server:
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "audio": True, "embeddedContext": True},
-                                          "_meta": {"freehandAudioSteer": True},
+                                          "_meta": {"freehandTextSteer": True, "freehandAudioSteer": True},
                                           "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
         if not self.initialized:
             raise RpcError(-32600, "Initialize the connection first.")
@@ -378,6 +381,8 @@ class Server:
         broker = acp_mcp.Broker(directory, specs)
         try:
             ctl = control.Controller(directory, cwd)
+            # ACP steers through transcript.json, never into a response already in flight.
+            ctl.agent.steerable = False
             if ctl.locked_elsewhere():
                 ctl.closed = True
                 raise RpcError(-32000, "Session is running in another Freehand process.")
